@@ -34,7 +34,7 @@ jobs:
           mount="$RUNNER_TEMP/books-image"
           hdiutil attach -readonly "$asset" -mountpoint "$mount" -nobrowse
           path="$RUNNER_TEMP/KI-Buchhaltung Schweiz.app"
-          ditto "$mount/KI-Buchhaltung Schweiz.app" "$path"
+          ditto "$mount/KIBuchhaltungSchweiz.app" "$path"
           hdiutil detach "$mount"
           file "$path/Contents/MacOS/KIBuchhaltungSchweiz" | grep arm64
           codesign --verify --deep "$path"

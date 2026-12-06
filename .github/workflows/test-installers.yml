@@ -1,0 +1,91 @@
+name: Plattformprüfung der veröffentlichten Installer
+
+on:
+  workflow_dispatch:
+    inputs:
+      release:
+        description: Tag der Testversion
+        required: true
+        default: v0.1.0
+
+permissions:
+  contents: read
+
+jobs:
+  mac-arm64:
+    runs-on: macos-15
+    timeout-minutes: 10
+    steps:
+      - name: ARM-Installer laden und prüfen
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.release }}
+        run: |
+          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          asset="KI-Buchhaltung-Schweiz-${TAG#v}-macOS-arm64.dmg"
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" -p "$asset" -p SHA256SUMS.txt
+          grep -F "  $asset" SHA256SUMS.txt | shasum -c -
+          hdiutil verify "$asset"
+      - name: DMG einbinden, App kopieren und starten
+        env:
+          TAG: ${{ inputs.release }}
+        run: |
+          asset="KI-Buchhaltung-Schweiz-${TAG#v}-macOS-arm64.dmg"
+          mount="$RUNNER_TEMP/books-image"
+          hdiutil attach -readonly "$asset" -mountpoint "$mount" -nobrowse
+          path="$RUNNER_TEMP/KI-Buchhaltung Schweiz.app"
+          ditto "$mount/KI-Buchhaltung Schweiz.app" "$path"
+          hdiutil detach "$mount"
+          file "$path/Contents/MacOS/KIBuchhaltungSchweiz" | grep arm64
+          codesign --verify --deep "$path"
+          echo "BOOKS_EXE=$path/Contents/MacOS/KIBuchhaltungSchweiz" >> "$GITHUB_ENV"
+          open -W -n "$path" --args --user-data-dir="$RUNNER_TEMP/first-start" &
+          launcher=$!
+          for n in {1..20}; do
+            if test -d "$RUNNER_TEMP/first-start/Local Storage"; then break; fi
+            sleep 1
+          done
+          test -d "$RUNNER_TEMP/first-start/Local Storage"
+          pgrep -f "$path/Contents/MacOS/KIBuchhaltungSchweiz"
+          kill "$launcher" || true
+          sw_vers
+  win-x64:
+    runs-on: windows-2025
+    timeout-minutes: 10
+    steps:
+      - name: x64-Installer laden und prüfen
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.release }}
+        run: |
+          if ($env:TAG -notmatch '^v[0-9]+\.[0-9]+\.[0-9]+$') { throw 'Ungültiger Tag' }
+          $asset = "KI-Buchhaltung-Schweiz-$($env:TAG.Substring(1))-Windows-x64-Setup.exe"
+          gh release download $env:TAG --repo $env:GITHUB_REPOSITORY -p $asset -p SHA256SUMS.txt
+          if ($LASTEXITCODE -ne 0) { throw 'Download fehlgeschlagen' }
+          $hash = ((Select-String -SimpleMatch "  $asset" SHA256SUMS.txt).Line -split ' +')[0]
+          if ((Get-FileHash -Algorithm SHA256 $asset).Hash -ne $hash) { throw 'Falsche Prüfsumme' }
+      - name: NSIS installieren und normales Anwendungsfenster öffnen
+        shell: pwsh
+        env:
+          TAG: ${{ inputs.release }}
+        run: |
+          $asset = "KI-Buchhaltung-Schweiz-$($env:TAG.Substring(1))-Windows-x64-Setup.exe"
+          $installer = Start-Process -FilePath (Resolve-Path $asset) -ArgumentList '/S' -PassThru -Wait
+          if ($installer.ExitCode -ne 0) { throw "Installer Exit $($installer.ExitCode)" }
+          $exe = Get-ChildItem "$env:LOCALAPPDATA\Programs" -Filter KIBuchhaltungSchweiz.exe -Recurse | Select-Object -First 1
+          if (!$exe) { throw 'Installierte x64-App nicht gefunden' }
+          $profile = Join-Path $env:RUNNER_TEMP 'first-start'
+          $process = Start-Process -FilePath $exe.FullName -ArgumentList "--user-data-dir=`"${profile}`"" -PassThru
+          for ($i = 0; $i -lt 30; $i++) {
+            $process.Refresh()
+            if ($process.HasExited -or $process.MainWindowTitle -like '*Buchhaltung Schweiz*') { break }
+            Start-Sleep -Seconds 1
+          }
+          if ($process.HasExited -or $process.MainWindowTitle -notlike '*Buchhaltung Schweiz*') {
+            throw 'Erststart hat kein sichtbares Anwendungsfenster geöffnet'
+          }
+          if (!(Test-Path (Join-Path $profile 'Local Storage'))) { throw 'Lokales Profil fehlt' }
+          $process.MainWindowTitle
+          Get-CimInstance Win32_OperatingSystem | Select-Object Caption, Version, OSArchitecture
+          $process.CloseMainWindow() | Out-Null
